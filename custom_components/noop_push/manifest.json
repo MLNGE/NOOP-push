@@ -1,7 +1,7 @@
 {
   "domain": "noop_push",
   "name": "NOOP Push",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "documentation": "https://github.com/MLNGE/ha-noop-push",
   "issue_tracker": "https://github.com/MLNGE/ha-noop-push/issues",
   "codeowners": ["@MLNGE"],

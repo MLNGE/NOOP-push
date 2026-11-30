@@ -166,6 +166,7 @@ class NoopPushSensor(CoordinatorEntity, SensorEntity, NoopPushEntity):
         self._attr_state_class = state_class
         self._attr_native_unit_of_measurement = unit
         self._precision = FIELD_PRECISION.get(field, 0)
+        self._logged_missing = False
 
     @property
     def native_value(self):
@@ -177,27 +178,22 @@ class NoopPushSensor(CoordinatorEntity, SensorEntity, NoopPushEntity):
             if record
             else None
         )
-        if record is None:
-            _LOGGER.debug(
-                "NOOP entity lookup missed key=%s field=%s coordinator_keys=%s",
-                self._key,
-                self._field,
-                sorted(str(key) for key in self.coordinator.data),
-            )
-        elif value is None:
-            _LOGGER.debug(
-                "NOOP entity field missing key=%s field=%s payload_fields=%s",
-                self._key,
-                self._field,
-                sorted(str(field) for field in record.get("payload", {})),
-            )
-        else:
-            _LOGGER.debug(
-                "NOOP entity value resolved key=%s field=%s value=%r",
-                self._key,
-                self._field,
-                value,
-            )
+        if value is None and not self._logged_missing:
+            self._logged_missing = True
+            if record is None:
+                _LOGGER.debug(
+                    "NOOP entity lookup missed key=%s field=%s coordinator_keys=%s",
+                    self._key,
+                    self._field,
+                    sorted(str(key) for key in self.coordinator.data),
+                )
+            else:
+                _LOGGER.debug(
+                    "NOOP entity field missing key=%s field=%s payload_fields=%s",
+                    self._key,
+                    self._field,
+                    sorted(str(field) for field in record.get("payload", {})),
+                )
         if self._attr_device_class == SensorDeviceClass.TIMESTAMP and value is not None:
             from datetime import UTC, datetime
 

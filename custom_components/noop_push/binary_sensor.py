@@ -74,29 +74,26 @@ class NoopPushChargingSensor(
         self._attr_unique_id = f"noop_push_{source_id}_{device_id}_battery_charging"
         self._attr_name = "Battery Charging"
         self._attr_device_class = BinarySensorDeviceClass.BATTERY_CHARGING
+        self._logged_missing = False
 
     @property
     def is_on(self):
         record = _find_record(self.coordinator.data, self._key)
         value = _field_value(record, "charging") if record else None
-        if record is None:
-            _LOGGER.debug(
-                "NOOP binary entity lookup missed key=%s coordinator_keys=%s",
-                self._key,
-                sorted(str(key) for key in self.coordinator.data),
-            )
-        elif value is None:
-            _LOGGER.debug(
-                "NOOP binary entity field missing key=%s payload_fields=%s",
-                self._key,
-                sorted(str(field) for field in record.get("payload", {})),
-            )
-        else:
-            _LOGGER.debug(
-                "NOOP binary entity value resolved key=%s field=charging value=%r",
-                self._key,
-                value,
-            )
+        if value is None and not self._logged_missing:
+            self._logged_missing = True
+            if record is None:
+                _LOGGER.debug(
+                    "NOOP binary entity lookup missed key=%s coordinator_keys=%s",
+                    self._key,
+                    sorted(str(key) for key in self.coordinator.data),
+                )
+            else:
+                _LOGGER.debug(
+                    "NOOP binary entity field missing key=%s payload_fields=%s",
+                    self._key,
+                    sorted(str(field) for field in record.get("payload", {})),
+                )
         return value
 
 
