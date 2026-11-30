@@ -66,5 +66,5 @@ Home Assistant keeps the latest value per entity. Append streams (`hrSample`,
 `battery`) are pruned to the configured **Append retention (days)** and capped
 at 2,000 recent rows, so a frequent sender cannot grow the integration store
 without bound. Replacement streams keep one stored row per day or sleep
-session. Pruning runs at startup and at most every five minutes while data
-arrives.
+session. Pruning runs at startup, as soon as the store reaches 10,000 rows,
+and otherwise at most every five minutes while data arrives.

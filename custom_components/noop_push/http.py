@@ -40,6 +40,7 @@ from .const import (
     MAX_DECODED_PAYLOAD,
     MAX_RECORDS,
     PRUNE_INTERVAL,
+    PRUNE_RECORD_THRESHOLD,
     PROTOCOL_VERSION,
     REPLACEMENT_STREAMS,
     CONF_VERBOSE_LOGGING,
@@ -164,7 +165,6 @@ class NoopPushView(HomeAssistantView):
         async with self._lock:
             try:
                 data = await self.store.async_load() or {}
-                self._maybe_prune(data)
                 acknowledgements = data.setdefault("acknowledgements", {})
                 ack_key = _scope_key(header)
                 prior = acknowledgements.get(ack_key)
@@ -215,6 +215,7 @@ class NoopPushView(HomeAssistantView):
                             if record["stream"] == stream
                         },
                     )
+                self._maybe_prune(data)
                 await self.store.async_save(data)
                 if self.coordinator is not None:
                     self.coordinator.async_set_updated_data(latest)
@@ -232,7 +233,6 @@ class NoopPushView(HomeAssistantView):
             storage_header = self._storage_header(header)
             async with self._lock:
                 data = await self.store.async_load() or {}
-                self._maybe_prune(data)
                 acknowledgements = data.setdefault("acknowledgements", {})
                 ack_key = _scope_key(header)
                 payload_hash = hashlib.sha256(decoded).hexdigest()
@@ -342,6 +342,7 @@ class NoopPushView(HomeAssistantView):
                             if record["stream"] == stream
                         },
                     )
+                self._maybe_prune(data)
                 await self.store.async_save(data)
                 if self.coordinator is not None:
                     self.coordinator.async_set_updated_data(latest)
@@ -363,11 +364,25 @@ class NoopPushView(HomeAssistantView):
     def _maybe_prune(self, data: dict[str, Any]) -> None:
         """Bound persisted history so one push cannot rewrite a huge store."""
         now = time.time()
+        records = data.get("records")
         last_pruned = data.get("prunedAt")
-        if isinstance(last_pruned, (int, float)) and now - last_pruned < PRUNE_INTERVAL:
+        due = (
+            not isinstance(last_pruned, (int, float))
+            or now - last_pruned >= PRUNE_INTERVAL
+        )
+        oversized = (
+            isinstance(records, dict) and len(records) >= PRUNE_RECORD_THRESHOLD
+        )
+        if not (due or oversized):
             return
+        before = len(records) if isinstance(records, dict) else 0
         _prune_storage(data, _entry_retention_days(self.entry), now)
         data["prunedAt"] = now
+        _LOGGER.debug(
+            "NOOP store pruned records_before=%d records_after=%d",
+            before,
+            len(records) if isinstance(records, dict) else 0,
+        )
 
     @property
     def _verbose_logging_enabled(self) -> bool:

@@ -1,5 +1,7 @@
 """Tests for the NOOP Push capabilities endpoint."""
 
+import types
+
 from aiohttp.test_utils import make_mocked_request
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.storage import Store
@@ -252,3 +254,31 @@ def test_refresh_scope_latest_falls_back_after_window_deletion():
     )
 
     assert latest["source|source|dailyMetric"] is first
+
+
+def test_maybe_prune_triggers_when_store_exceeds_row_threshold(monkeypatch):
+    """A fast backfill is trimmed before the five-minute timer fires."""
+    now = 5_000_000.0
+    monkeypatch.setattr(http_module, "time", types.SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(http_module, "PRUNE_RECORD_THRESHOLD", 3)
+    monkeypatch.setattr(http_module, "MAX_APPEND_RECORDS", 2000)
+    rows = [
+        _stored("hrSample", {"ts": now - offset}, {"bpm": offset})
+        for offset in (4, 3, 2, 1)
+    ]
+    data = {
+        "records": _stored_records(*rows),
+        "latest": {},
+        "acknowledgements": {},
+        "prunedAt": now - 1,
+    }
+    view = http_module.NoopPushView(
+        None,
+        types.SimpleNamespace(options={}, data={"retention_days": 0}),
+        None,
+        "state-id",
+    )
+
+    view._maybe_prune(data)
+
+    assert data["records"] == {}
