@@ -33,4 +33,9 @@ ERROR_REPLACEMENT_CONFLICT = "replacement_conflict"
 APPEND_STREAMS = ("hrSample", "battery")
 MAX_DECODED_PAYLOAD = 4 * 1024 * 1024
 MAX_RECORDS = 5000
+
+# Keep persisted append history bounded; every push rewrites the whole store.
+MAX_APPEND_RECORDS = 2000
+MAX_ACKNOWLEDGEMENTS = 1024
+PRUNE_INTERVAL = 300
 REPLACEMENT_STREAMS = ("dailyMetric", "sleepSession")

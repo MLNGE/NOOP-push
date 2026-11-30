@@ -4,6 +4,7 @@ from aiohttp.test_utils import make_mocked_request
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.storage import Store
 
+import custom_components.noop_push.http as http_module
 from custom_components.noop_push.http import (
     NoopPushView,
     _append_record_keys,
@@ -126,3 +127,128 @@ async def test_get_rejects_bad_token(hass):
     )
     response = await _view(hass).get(request)
     assert response.status == 401
+
+
+def _stored(stream, primary_key, payload=None):
+    return {
+        "sourceId": "source",
+        "deviceId": "source",
+        "stream": stream,
+        "primaryKey": primary_key,
+        "payload": payload or {},
+        "endCursor": None,
+        "batchId": "batch",
+    }
+
+
+def _stored_records(*records):
+    return {
+        http_module._record_key(record, {"key": record["primaryKey"]}): record
+        for record in records
+    }
+
+
+def test_prune_storage_enforces_retention_and_keeps_latest(monkeypatch):
+    """Expired append rows go, the row behind a sensor stays, other streams stay."""
+    now = 1_000_000.0
+    old = _stored("hrSample", {"ts": now - 40 * 86400}, {"bpm": 50})
+    recent = _stored("hrSample", {"ts": now - 3600}, {"bpm": 60})
+    stale_latest = _stored("battery", {"ts": now - 90 * 86400}, {"soc": 10})
+    daily = _stored("dailyMetric", {"day": "2020-01-01"}, {"steps": 1})
+    records = _stored_records(old, recent, stale_latest, daily)
+    data = {
+        "records": records,
+        "latest": {"source|source|battery": stale_latest},
+        "acknowledgements": {},
+    }
+    monkeypatch.setattr(http_module, "MAX_APPEND_RECORDS", 2000)
+
+    http_module._prune_storage(data, 30, now)
+
+    assert http_module._stored_record_key(old) not in records
+    assert http_module._stored_record_key(recent) in records
+    assert http_module._stored_record_key(stale_latest) in records
+    assert http_module._stored_record_key(daily) in records
+
+
+def test_prune_storage_keeps_only_latest_when_retention_disabled(monkeypatch):
+    """Retention 0 keeps only the rows currently backing entities."""
+    now = 2_000_000.0
+    older = _stored("hrSample", {"ts": now - 100}, {"bpm": 50})
+    newest = _stored("hrSample", {"ts": now - 10}, {"bpm": 60})
+    records = _stored_records(older, newest)
+    data = {
+        "records": records,
+        "latest": {"source|source|hrSample": newest},
+        "acknowledgements": {},
+    }
+    monkeypatch.setattr(http_module, "MAX_APPEND_RECORDS", 2000)
+
+    http_module._prune_storage(data, 0, now)
+
+    assert list(records) == [http_module._stored_record_key(newest)]
+
+
+def test_prune_storage_caps_append_rows(monkeypatch):
+    """A high-frequency sender cannot grow the store without bound."""
+    now = 3_000_000.0
+    monkeypatch.setattr(http_module, "MAX_APPEND_RECORDS", 2)
+    rows = [
+        _stored("hrSample", {"ts": now - offset}, {"bpm": offset})
+        for offset in (50, 40, 30, 20, 10)
+    ]
+    records = _stored_records(*rows)
+    data = {
+        "records": records,
+        "latest": {"source|source|hrSample": rows[-1]},
+        "acknowledgements": {},
+    }
+
+    http_module._prune_storage(data, 30, now)
+
+    assert set(records) == {
+        http_module._stored_record_key(rows[3]),
+        http_module._stored_record_key(rows[4]),
+    }
+
+
+def test_prune_storage_caps_acknowledgements(monkeypatch):
+    """Batch acknowledgements only need to cover recent retries."""
+    monkeypatch.setattr(http_module, "MAX_ACKNOWLEDGEMENTS", 2)
+    data = {
+        "records": {},
+        "acknowledgements": {"a": {}, "b": {}, "c": {}, "d": {}},
+    }
+
+    http_module._prune_storage(data, 30, 4_000_000.0)
+
+    assert list(data["acknowledgements"]) == ["c", "d"]
+
+
+def test_update_latest_only_advances_matching_scopes():
+    """Append batches update their own scopes and never regress a newer value."""
+    older = _stored("hrSample", {"ts": 10}, {"bpm": 50})
+    newer = _stored("hrSample", {"ts": 20}, {"bpm": 60})
+    battery = _stored("battery", {"ts": 5}, {"soc": 40})
+    latest = {"source|source|battery": battery}
+
+    http_module._update_latest(latest, [newer])
+    http_module._update_latest(latest, [older])
+
+    assert latest["source|source|hrSample"] is newer
+    assert latest["source|source|battery"] is battery
+
+
+def test_refresh_scope_latest_falls_back_after_window_deletion():
+    """Replacing a day's metrics restores the previous day as latest."""
+    first = _stored("dailyMetric", {"day": "2026-11-29"}, {"steps": 1})
+    second = _stored("dailyMetric", {"day": "2026-11-30"}, {"steps": 2})
+    records = _stored_records(first, second)
+    latest = {"source|source|dailyMetric": second}
+    del records[http_module._stored_record_key(second)]
+
+    http_module._refresh_scope_latest(
+        latest, records, "source", "source", "dailyMetric"
+    )
+
+    assert latest["source|source|dailyMetric"] is first

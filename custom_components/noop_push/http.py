@@ -7,7 +7,9 @@ import hashlib
 import json
 import logging
 import secrets
+import time
 from asyncio import Lock
+from collections.abc import Iterable
 from typing import Any
 
 from aiohttp import web
@@ -18,6 +20,7 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     APPEND_STREAMS,
+    CONF_RETENTION_DAYS,
     CONF_STREAMS,
     CONF_TOKEN,
     ENDPOINT,
@@ -32,8 +35,11 @@ from .const import (
     ERROR_UNSUPPORTED_MEDIA_TYPE,
     ERROR_UNSUPPORTED_STREAM,
     ERROR_UNSUPPORTED_PROTOCOL,
+    MAX_ACKNOWLEDGEMENTS,
+    MAX_APPEND_RECORDS,
     MAX_DECODED_PAYLOAD,
     MAX_RECORDS,
+    PRUNE_INTERVAL,
     PROTOCOL_VERSION,
     REPLACEMENT_STREAMS,
     CONF_VERBOSE_LOGGING,
@@ -158,6 +164,7 @@ class NoopPushView(HomeAssistantView):
         async with self._lock:
             try:
                 data = await self.store.async_load() or {}
+                self._maybe_prune(data)
                 acknowledgements = data.setdefault("acknowledgements", {})
                 ack_key = _scope_key(header)
                 prior = acknowledgements.get(ack_key)
@@ -189,7 +196,10 @@ class NoopPushView(HomeAssistantView):
                     "status": "accepted",
                 }
                 acknowledgements[ack_key] = {"payloadHash": payload_hash, "ack": ack}
-                data["latest"] = _latest_entities(stored_records)
+                latest = data.setdefault("latest", {})
+                _update_latest(
+                    latest, (stored_records[key] for key in records_by_key)
+                )
                 if self._verbose_logging_enabled:
                     _LOGGER.debug(
                         "Accepted NOOP batch stream=%s records=%d latest_values=%s",
@@ -199,16 +209,16 @@ class NoopPushView(HomeAssistantView):
                             stream: record["payload"]
                             for stream in {
                                 record["stream"]
-                                for record in data["latest"].values()
+                                for record in latest.values()
                             }
-                            for record in data["latest"].values()
+                            for record in latest.values()
                             if record["stream"] == stream
                         },
                     )
                 await self.store.async_save(data)
                 if self.coordinator is not None:
-                    self.coordinator.async_set_updated_data(data["latest"])
-                    self._add_new_entities(data["latest"])
+                    self.coordinator.async_set_updated_data(latest)
+                    self._add_new_entities(latest)
                 return web.json_response(ack)
             except (OSError, TypeError, ValueError):
                 return _error(500, ERROR_INTERNAL)
@@ -222,6 +232,7 @@ class NoopPushView(HomeAssistantView):
             storage_header = self._storage_header(header)
             async with self._lock:
                 data = await self.store.async_load() or {}
+                self._maybe_prune(data)
                 acknowledgements = data.setdefault("acknowledgements", {})
                 ack_key = _scope_key(header)
                 payload_hash = hashlib.sha256(decoded).hexdigest()
@@ -308,7 +319,14 @@ class NoopPushView(HomeAssistantView):
                     "ack": ack,
                 }
                 del staging[stage_key]
-                data["latest"] = _latest_entities(stored_records)
+                latest = data.setdefault("latest", {})
+                _refresh_scope_latest(
+                    latest,
+                    stored_records,
+                    storage_header["sourceId"],
+                    storage_header["deviceId"],
+                    header["stream"],
+                )
                 if self._verbose_logging_enabled:
                     _LOGGER.debug(
                         "Accepted NOOP replacement stream=%s records=%d latest_values=%s",
@@ -318,16 +336,16 @@ class NoopPushView(HomeAssistantView):
                             stream: record["payload"]
                             for stream in {
                                 record["stream"]
-                                for record in data["latest"].values()
+                                for record in latest.values()
                             }
-                            for record in data["latest"].values()
+                            for record in latest.values()
                             if record["stream"] == stream
                         },
                     )
                 await self.store.async_save(data)
                 if self.coordinator is not None:
-                    self.coordinator.async_set_updated_data(data["latest"])
-                    self._add_new_entities(data["latest"])
+                    self.coordinator.async_set_updated_data(latest)
+                    self._add_new_entities(latest)
                 return web.json_response(ack)
         except ValueError as err:
             code = str(err)
@@ -341,6 +359,15 @@ class NoopPushView(HomeAssistantView):
     def _storage_header(self, header: dict[str, Any]) -> dict[str, Any]:
         """Group all device IDs from one NOOP installation together."""
         return {**header, "deviceId": header["sourceId"]}
+
+    def _maybe_prune(self, data: dict[str, Any]) -> None:
+        """Bound persisted history so one push cannot rewrite a huge store."""
+        now = time.time()
+        last_pruned = data.get("prunedAt")
+        if isinstance(last_pruned, (int, float)) and now - last_pruned < PRUNE_INTERVAL:
+            return
+        _prune_storage(data, _entry_retention_days(self.entry), now)
+        data["prunedAt"] = now
 
     @property
     def _verbose_logging_enabled(self) -> bool:
@@ -376,8 +403,115 @@ class NoopPushView(HomeAssistantView):
             )
             if entities:
                 callback(entities, True)
-        if self.coordinator is not None:
-            self.coordinator.async_set_updated_data(data)
+
+
+def _entry_retention_days(entry: ConfigEntry) -> int:
+    """Return the configured append retention, preferring options."""
+    value = entry.options.get(
+        CONF_RETENTION_DAYS, entry.data.get(CONF_RETENTION_DAYS, 30)
+    )
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError):
+        return 30
+
+
+def _stored_record_key(record: dict[str, Any]) -> str:
+    """Rebuild the storage key of an already stored record."""
+    return _record_key(record, {"key": record["primaryKey"]})
+
+
+def _prune_storage(data: dict[str, Any], retention_days: int, now: float) -> None:
+    """Drop append history outside retention and cap the persisted store size."""
+    acknowledgements = data.get("acknowledgements")
+    if isinstance(acknowledgements, dict) and len(acknowledgements) > MAX_ACKNOWLEDGEMENTS:
+        for key in list(acknowledgements)[: len(acknowledgements) - MAX_ACKNOWLEDGEMENTS]:
+            del acknowledgements[key]
+    records = data.get("records")
+    if not isinstance(records, dict) or not records:
+        return
+    latest_keys: set[str] = set()
+    latest = data.get("latest")
+    if isinstance(latest, dict):
+        for record in latest.values():
+            if isinstance(record, dict) and isinstance(record.get("primaryKey"), dict):
+                try:
+                    latest_keys.add(_stored_record_key(record))
+                except (KeyError, TypeError):
+                    continue
+    cutoff = now - max(retention_days, 0) * 86400
+    append_rows: list[tuple[float, str]] = []
+    expired: list[str] = []
+    for key, record in list(records.items()):
+        if not isinstance(record, dict) or record.get("stream") not in APPEND_STREAMS:
+            continue
+        primary_key = record.get("primaryKey")
+        ts = primary_key.get("ts") if isinstance(primary_key, dict) else None
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            continue
+        if retention_days <= 0 or ts < cutoff:
+            if key not in latest_keys:
+                expired.append(key)
+            continue
+        append_rows.append((ts, key))
+    for key in expired:
+        del records[key]
+    overflow = len(append_rows) - MAX_APPEND_RECORDS
+    if overflow > 0:
+        append_rows.sort()
+        for _, key in append_rows[:overflow]:
+            if key not in latest_keys:
+                records.pop(key, None)
+
+
+def _is_newer(record: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Compare two records by their natural key, tolerating missing keys."""
+    new_key = _latest_key(record)
+    if new_key is None:
+        return False
+    current_key = _latest_key(current)
+    return current_key is None or new_key > current_key
+
+
+def _update_latest(
+    latest: dict[str, Any], records: Iterable[dict[str, Any]]
+) -> None:
+    """Update only the scopes touched by a batch instead of rescanning all records."""
+    for record in records:
+        scope = f"{record['sourceId']}|{record['deviceId']}|{record['stream']}"
+        current = latest.get(scope)
+        if current is None or _is_newer(record, current):
+            latest[scope] = record
+
+
+def _refresh_scope_latest(
+    latest: dict[str, Any],
+    records: dict[str, dict[str, Any]],
+    source_id: str,
+    device_id: str,
+    stream: str,
+) -> None:
+    """Recompute one scope after a replacement window changed its rows."""
+    scope = f"{source_id}|{device_id}|{stream}"
+    prefix = _scope_key_prefix(source_id, device_id, stream)
+    best = None
+    for key, record in records.items():
+        if key.startswith(prefix) and (best is None or _is_newer(record, best)):
+            best = record
+    if best is None:
+        latest.pop(scope, None)
+    else:
+        latest[scope] = best
+
+
+def _scope_key_prefix(source_id: Any, device_id: Any, stream: Any) -> str:
+    """Return the storage-key prefix shared by every row of one scope."""
+    return (
+        json.dumps(
+            [source_id, device_id, stream], separators=(",", ":")
+        )[:-1]
+        + ","
+    )
 
 
 def _error(status: int, code: str) -> web.Response:
@@ -551,15 +685,8 @@ def _deduplicate_append_records(
 
 def _latest_entities(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
     latest: dict[str, Any] = {}
-    for record in records.values():
-        scope = (record["sourceId"], record["deviceId"], record["stream"])
-        current = latest.get(scope)
-        if current is None or _latest_key(record) > _latest_key(current):
-            latest[scope] = record
-    return {
-        f"{source}|{device}|{stream}": record
-        for (source, device, stream), record in latest.items()
-    }
+    _update_latest(latest, records.values())
+    return latest
 
 
 def _latest_key(record: dict[str, Any]) -> Any:

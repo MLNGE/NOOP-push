@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import time
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, STORAGE_KEY, STORAGE_VERSION
 from .coordinator import NoopPushCoordinator
-from .http import NoopPushView, _latest_entities
+from .http import (
+    NoopPushView,
+    _entry_retention_days,
+    _latest_entities,
+    _prune_storage,
+)
 
 PLATFORMS: list[str] = ["sensor", "binary_sensor"]
 
@@ -33,6 +40,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
     if data.get("records"):
         data["latest"] = _latest_entities(data["records"])
+    now = time.time()
+    _prune_storage(data, _entry_retention_days(entry), now)
+    data["prunedAt"] = now
     await store.async_save(data)
 
     coordinator = NoopPushCoordinator(hass)
